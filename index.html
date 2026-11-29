@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ant Rules</title>
+<style>
+  body { margin: 0; font: 14px system-ui, sans-serif; display: flex; height: 100vh; background: #1e1e1e; color: #ddd; }
+  #side { width: 330px; padding: 12px; overflow: auto; box-sizing: border-box; background: #252526; display: flex; flex-direction: column; gap: 8px; }
+  #side h3 { margin: 6px 0 2px; }
+  textarea { width: 100%; height: 150px; background: #111; color: #7fff7f; font: 13px Consolas, monospace; border: 1px solid #444; box-sizing: border-box; padding: 6px; }
+  button { padding: 4px 8px; margin: 2px 0; cursor: pointer; }
+  #main { flex: 1; position: relative; min-width: 0; }
+  #floor { display: block; width: 100%; height: 100%; cursor: grab; }
+  #preview { max-width: 100%; border: 1px solid #444; cursor: crosshair; }
+  #preview.hidden { display: none; }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  #status { font: 12px Consolas, monospace; white-space: pre; background: #111; padding: 6px; }
+  #err { color: #ff6b6b; font: 12px Consolas, monospace; white-space: pre-wrap; min-height: 1em; }
+  .hint { color: #999; font-size: 12px; }
+  #swatches span { display: inline-block; width: 22px; height: 22px; border: 1px solid #888; margin: 2px; }
+  #drop { border: 1px dashed #555; padding: 8px; text-align: center; color: #999; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="side">
+  <h3>Rules</h3>
+  <div class="hint">One rule per line: <code>COLOR TURN NEW</code><br>
+    COLOR and NEW are hex colours (e.g. <code>#ffffff</code>).<br>
+    TURN: <code>R</code> right, <code>L</code> left, <code>U</code> U-turn, <code>N</code> none.<br>
+    The first colour listed is the floor colour. <code>//</code> starts a comment.</div>
+  <textarea id="rules" spellcheck="false"></textarea>
+  <div id="err"></div>
+  <div id="swatches"></div>
+
+  <h3>Image</h3>
+  <div id="drop">Drop an image here, or <input type="file" id="file" accept="image/*"></div>
+  <canvas id="preview" class="hidden"></canvas>
+  <label><input type="checkbox" id="sample"> Sample mode: click the image to add its colour as a rule</label>
+  <div class="row"><button id="paint">Paint image onto floor (centred on origin)</button></div>
+
+  <h3>Simulation</h3>
+  <div class="row">
+    <button id="play">Play</button>
+    <button id="step">Step</button>
+    <button id="reset">Reset</button>
+    <button id="center">Centre on ant</button>
+  </div>
+  <label>Speed (steps/s) <input type="range" id="speed" min="1" max="5000" value="200"></label>
+  <div class="hint">Drag the floor to pan, mouse wheel to zoom.</div>
+  <div id="status"></div>
+</div>
+<div id="main"><canvas id="floor"></canvas></div>
+
+<script>
+const DIRS = [[0, -1], [1, 0], [0, 1], [-1, 0]];   // up, right, down, left
+const DIR_NAMES = ['up', 'right', 'down', 'left'];
+const DEFAULT_RULES = '#ffffff L #00ff00\n#00ff00 R #ffffff';
+
+const $ = id => document.getElementById(id);
+const canvas = $('floor'), ctx = canvas.getContext('2d');
+const preview = $('preview'), pctx = preview.getContext('2d');
+
+let rules = new Map();      // colour -> { turn, next }
+let bg = '#ffffff';         // floor colour = first colour in the rules
+let floor = new Map();      // "x,y" -> { x, y, c } for cells that are not the floor colour
+let ant = { x: 0, y: 0, d: 0 };
+let steps = 0;
+let running = false;
+let cam = { x: 0, y: 0, z: 12 };   // centre in cell units, z = pixels per cell
+let srcCanvas = null;              // full-size copy of the loaded image
+
+function normHex(v) {
+  const m = v.match(/^#?([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (!m) return null;
+  let h = m[1].toLowerCase();
+  if (h.length === 3) h = [...h].map(c => c + c).join('');
+  return '#' + h;
+}
+
+function parseRules(text) {
+  const r = new Map(), errs = [];
+  text.split('\n').forEach((raw, i) => {
+    const line = raw.replace(/\/\/.*$/, '').trim();
+    if (!line) return;
+    const t = line.split(/\s+/);
+    if (t.length !== 3) { errs.push(`line ${i + 1}: expected COLOR TURN NEW`); return; }
+    const c = normHex(t[0]), turn = t[1].toUpperCase(), next = normHex(t[2]);
+    if (!c || !next) { errs.push(`line ${i + 1}: colours must be hex, e.g. #ff0000`); return; }
+    if (!['L', 'R', 'U', 'N'].includes(turn)) { errs.push(`line ${i + 1}: turn must be L, R, U or N`); return; }
+    r.set(c, { turn, next });
+  });
+  for (const { next } of r.values()) {
+    if (!r.has(next)) errs.push(`colour ${next} is written by a rule but has no rule of its own`);
+  }
+  return { rules: r, errs };
+}
+
+function applyRules() {
+  const text = $('rules').value;
+  const { rules: r, errs } = parseRules(text);
+  $('err').textContent = errs.join('\n');
+  if (errs.length || r.size === 0) return;     // keep the last valid rules
+  rules = r;
+  bg = r.keys().next().value;
+  localStorage.setItem('antRules', text);
+  renderSwatches();
+}
+
+function renderSwatches() {
+  $('swatches').innerHTML = '';
+  for (const [c, rule] of rules) {
+    const s = document.createElement('span');
+    s.style.background = c;
+    s.title = `${c}: ${rule.turn} -> ${rule.next}`;
+    $('swatches').appendChild(s);
+  }
+}
+
+function stepOnce() {
+  if (!rules.size) return;
+  const key = ant.x + ',' + ant.y;
+  const cell = floor.get(key);
+  const c = cell ? cell.c : bg;
+  const r = rules.get(c) || rules.get(bg);
+  if (r.turn === 'R') ant.d = (ant.d + 1) % 4;
+  else if (r.turn === 'L') ant.d = (ant.d + 3) % 4;
+  else if (r.turn === 'U') ant.d = (ant.d + 2) % 4;
+  if (r.next === bg) floor.delete(key);
+  else floor.set(key, { x: ant.x, y: ant.y, c: r.next });
+  ant.x += DIRS[ant.d][0];
+  ant.y += DIRS[ant.d][1];
+  steps++;
+}
+
+function draw() {
+  const W = canvas.width, H = canvas.height, z = cam.z;
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const x0 = cam.x - W / 2 / z, x1 = cam.x + W / 2 / z;
+  const y0 = cam.y - H / 2 / z, y1 = cam.y + H / 2 / z;
+  const sx = x => Math.floor((x - cam.x) * z + W / 2);
+  const sy = y => Math.floor((y - cam.y) * z + H / 2);
+
+  for (const cell of floor.values()) {
+    if (cell.x < x0 - 1 || cell.x > x1 + 1 || cell.y < y0 - 1 || cell.y > y1 + 1) continue;
+    ctx.fillStyle = cell.c;
+    const left = sx(cell.x), top = sy(cell.y);
+    ctx.fillRect(left, top, sx(cell.x + 1) - left, sy(cell.y + 1) - top);
+  }
+
+  if (z >= 8) {
+    ctx.strokeStyle = 'rgba(0,0,0,0.15)';
+    ctx.beginPath();
+    for (let x = Math.floor(x0); x <= Math.ceil(x1); x++) { ctx.moveTo(sx(x) + 0.5, 0); ctx.lineTo(sx(x) + 0.5, H); }
+    for (let y = Math.floor(y0); y <= Math.ceil(y1); y++) { ctx.moveTo(0, sy(y) + 0.5); ctx.lineTo(W, sy(y) + 0.5); }
+    ctx.stroke();
+  }
+
+  // ant: triangle pointing in its heading
+  const ax = (ant.x + 0.5 - cam.x) * z + W / 2;
+  const ay = (ant.y + 0.5 - cam.y) * z + H / 2;
+  const [dx, dy] = DIRS[ant.d];
+  const r = Math.max(z * 0.45, 3);
+  ctx.fillStyle = '#e0245e';
+  ctx.beginPath();
+  ctx.moveTo(ax + dx * r, ay + dy * r);
+  ctx.lineTo(ax - dx * r * 0.6 - dy * r * 0.6, ay - dy * r * 0.6 + dx * r * 0.6);
+  ctx.lineTo(ax - dx * r * 0.6 + dy * r * 0.6, ay - dy * r * 0.6 - dx * r * 0.6);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function updateStatus() {
+  $('status').textContent =
+    `steps: ${steps}\n` +
+    `ant: (${ant.x}, ${ant.y}) facing ${DIR_NAMES[ant.d]}\n` +
+    `non-floor cells: ${floor.size}\n` +
+    `zoom: ${cam.z.toFixed(1)} px/cell`;
+}
+
+function resize() {
+  canvas.width = canvas.clientWidth;
+  canvas.height = canvas.clientHeight;
+}
+
+let last = 0, acc = 0;
+function frame(t) {
+  if (running) {
+    if (!last) last = t;
+    acc += $('speed').value * (t - last) / 1000;
+    last = t;
+    let n = Math.floor(acc);
+    acc -= n;
+    n = Math.min(n, 50000);
+    for (let i = 0; i < n; i++) stepOnce();
+  } else {
+    last = 0;
+    acc = 0;
+  }
+  draw();
+  updateStatus();
+  requestAnimationFrame(frame);
+}
+
+// ---- image loading and sampling ----
+function loadImage(file) {
+  if (!file || !file.type.startsWith('image/')) return;
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    srcCanvas = document.createElement('canvas');
+    srcCanvas.width = img.naturalWidth;
+    srcCanvas.height = img.naturalHeight;
+    srcCanvas.getContext('2d').drawImage(img, 0, 0);
+    const s = Math.min(1, 300 / img.naturalWidth);
+    preview.width = Math.max(1, Math.round(img.naturalWidth * s));
+    preview.height = Math.max(1, Math.round(img.naturalHeight * s));
+    pctx.drawImage(srcCanvas, 0, 0, preview.width, preview.height);
+    preview.classList.remove('hidden');
+    URL.revokeObjectURL(url);
+  };
+  img.src = url;
+}
+
+preview.addEventListener('click', e => {
+  if (!$('sample').checked || !srcCanvas) return;
+  const r = preview.getBoundingClientRect();
+  const x = Math.min(srcCanvas.width - 1, Math.floor((e.clientX - r.left) * srcCanvas.width / r.width));
+  const y = Math.min(srcCanvas.height - 1, Math.floor((e.clientY - r.top) * srcCanvas.height / r.height));
+  const [R, G, B] = srcCanvas.getContext('2d').getImageData(x, y, 1, 1).data;
+  const hex = '#' + [R, G, B].map(v => v.toString(16).padStart(2, '0')).join('');
+  if (parseRules($('rules').value).rules.has(hex)) {
+    $('err').textContent = `${hex} already has a rule`;
+    return;
+  }
+  const text = $('rules').value.trimEnd();
+  $('rules').value = (text ? text + '\n' : '') + `${hex} R ${hex}`;   // placeholder rule: edit it
+  applyRules();
+});
+
+function paintImage() {
+  if (!srcCanvas || !rules.size) return;
+  const w = srcCanvas.width, h = srcCanvas.height;
+  const d = srcCanvas.getContext('2d').getImageData(0, 0, w, h).data;
+  const pal = [...rules.keys()].map(hex => ({
+    hex, rgb: [1, 3, 5].map(i => parseInt(hex.substr(i, 2), 16))
+  }));
+  const ox = -Math.floor(w / 2), oy = -Math.floor(h / 2);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (d[i + 3] < 128) continue;                    // skip transparent pixels
+      let best = pal[0], bestD = Infinity;
+      for (const p of pal) {
+        const dd = (d[i] - p.rgb[0]) ** 2 + (d[i + 1] - p.rgb[1]) ** 2 + (d[i + 2] - p.rgb[2]) ** 2;
+        if (dd < bestD) { bestD = dd; best = p; }
+      }
+      const X = ox + x, Y = oy + y, key = X + ',' + Y;
+      if (best.hex === bg) floor.delete(key);
+      else floor.set(key, { x: X, y: Y, c: best.hex });
+    }
+  }
+}
+
+// ---- wiring ----
+$('rules').value = localStorage.getItem('antRules') ?? DEFAULT_RULES;
+$('rules').addEventListener('input', applyRules);
+applyRules();
+
+$('file').addEventListener('change', e => loadImage(e.target.files[0]));
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => {
+  e.preventDefault();
+  loadImage(e.dataTransfer.files[0]);
+});
+$('paint').addEventListener('click', paintImage);
+
+$('play').addEventListener('click', () => {
+  running = !running;
+  $('play').textContent = running ? 'Pause' : 'Play';
+});
+$('step').addEventListener('click', () => { if (!running) stepOnce(); });
+$('reset').addEventListener('click', () => {
+  floor.clear();
+  ant = { x: 0, y: 0, d: 0 };
+  steps = 0;
+  running = false;
+  $('play').textContent = 'Play';
+});
+$('center').addEventListener('click', () => { cam.x = ant.x + 0.5; cam.y = ant.y + 0.5; });
+
+let drag = null;
+canvas.addEventListener('mousedown', e => { drag = { x: e.clientX, y: e.clientY }; canvas.style.cursor = 'grabbing'; });
+window.addEventListener('mouseup', () => { drag = null; canvas.style.cursor = 'grab'; });
+window.addEventListener('mousemove', e => {
+  if (!drag) return;
+  cam.x -= (e.clientX - drag.x) / cam.z;
+  cam.y -= (e.clientY - drag.y) / cam.z;
+  drag = { x: e.clientX, y: e.clientY };
+});
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const W = canvas.width, H = canvas.height;
+  const mx = e.offsetX - W / 2, my = e.offsetY - H / 2;
+  const wx = cam.x + mx / cam.z, wy = cam.y + my / cam.z;
+  cam.z = Math.min(200, Math.max(1, cam.z * Math.exp(-e.deltaY * 0.001)));
+  cam.x = wx - mx / cam.z;
+  cam.y = wy - my / cam.z;
+}, { passive: false });
+
+window.addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
